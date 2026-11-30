@@ -56,6 +56,8 @@ babysitting — and it did.
 - **Automatic resume** after a crash — an SQLite state DB tracks every exported message.
 - **Optional dedup** by `Message-ID` across archives/folders.
 - **Year/month filtering** — export only selected years (and months for a single year).
+- **Full-text search + export** — `--search "word"` (or the GUI search card) exports
+  only the emails containing it; `--search-preview` shows the counts first.
 - **Split by year** — organize output into `archive/YYYY/` subfolders.
 - **Accurate progress bar** — optional up-front message count for a fixed total.
 - **Crash-safe atomic writes** (`.eml.tmp` + `fsync` + `os.replace`).

@@ -38,7 +38,8 @@ from pathlib import Path
 try:
     from mailstore_webapi_export import (
         WebClient, AuthExpired, ApiError, load_env_file,
-        _is_cached_search_expired,
+        _is_cached_search_expired, build_search_payload,
+        MAX_PARALLEL_SEARCHES, SEARCH_RESULTS_PAGE_SIZE as RESULTS_PAGE_SIZE,
     )
     from mailstore_export import (
         banner, section, ask, ask_int, ask_yes_no, ask_password,
@@ -51,59 +52,17 @@ except ImportError as e:
 
 
 # ---------------------------------------------------------------------------
-# Search payload
-# ---------------------------------------------------------------------------
-# Cap on parallel searches. MailStore's search cache saturates fast: >8
-# concurrent searches start returning HTTP 500 "cached search expired".
-MAX_PARALLEL_SEARCHES = 8
-
-# Page size for /api/searches/{id}/results.
-RESULTS_PAGE_SIZE = 500
-
-
-def build_search_payload(query: str, scope: dict, folder: str | None,
-                         recurse: bool = True) -> dict:
-    """Build the JSON body for POST /api/searches.
-
-    Field order and full key set match the payload that MailStore Web Access
-    sends from the browser (captured via DevTools). All fields appear to be
-    required for the API's input validation, even when null.
-    """
-    return {
-        "querySubject":            bool(scope.get("subject", True)),
-        "queryFromToCcBcc":        bool(scope.get("addresses", True)),
-        "queryMessageBody":        bool(scope.get("body", True)),
-        "queryAttachments":        bool(scope.get("attachments", True)),
-        "queryAttachmentContents": bool(scope.get("attachment_contents", False)),
-        "hasAttachments":          None,
-        "folderRecurse":           bool(recurse),
-        "query":                   query,
-        "from":                    None,
-        "to":                      None,
-        "folder":                  folder or None,
-        "priority":                "NotSpecified",
-        "sizeMin":                 None,
-        "sizeMax":                 None,
-    }
-
-
-# ---------------------------------------------------------------------------
 # Search execution
 # ---------------------------------------------------------------------------
+# The search payload (build_search_payload), the parallel-search cap and the
+# results page size live in mailstore_webapi_export.py, shared with its
+# --search mode so the two tools can never drift apart.
 
 def _create_text_search(client: WebClient, query: str, scope: dict,
                         folder: str, sort: str = "d-desc") -> str:
     """POST /api/searches with a free-text query. Returns the searchId."""
-    body = build_search_payload(query, scope, folder, recurse=True)
-    data = client._json(
-        "POST", "/api/searches",
-        params={"sortCriteria": sort},
-        json_body=body,
-    )
-    sid = data.get("searchId")
-    if not sid:
-        raise ApiError(0, f"create_search returned no searchId: {data}", b"")
-    return sid
+    return client.create_text_search(query, scope, folder, recursive=True,
+                                     sort_criteria=sort)
 
 
 def _download_url(base_url: str, gid, mid) -> str:
@@ -170,6 +129,7 @@ def search_archive(client: WebClient, archive: str, query: str, scope: dict,
         }
 
     items: list[dict] = []
+    error = None
     if total > 0:
         try:
             items = _collect_all_results(client, sid, total, logger)
@@ -177,13 +137,21 @@ def search_archive(client: WebClient, archive: str, query: str, scope: dict,
             raise
         except Exception as e:
             logger.error(f"collect_results failed for {archive!r}: {e}")
+            error = f"collect_results failed: {e}"
+        if error is None and len(items) < total:
+            # Pagination stopped early (e.g. search cache expired): the
+            # server-side count is real but the item list is truncated.
+            error = f"partial results: {len(items):,}/{total:,} collected"
 
-    return {
+    out = {
         "archive": archive,
         "matches": total,
         "items": items,
         "elapsed_s": round(time.time() - t0, 2),
     }
+    if error:
+        out["error"] = error
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +205,12 @@ def print_results_table(results: list[dict], max_rows: int) -> None:
     print()
     print("=" * 120)
     print(f"RESULTS: {total:,} matches across {len(results)} archive(s)")
+    incomplete = [r for r in results if r.get("error")]
+    if incomplete:
+        print(f"{sym('⚠', '!')}  INCOMPLETE: {len(incomplete)} archive(s) "
+              f"failed or returned partial results:")
+        for r in incomplete:
+            print(f"     - {r['archive']}: {r['error'][:90]}")
     print("=" * 120)
     if total == 0:
         print("No matches.")
@@ -313,8 +287,8 @@ def run_wizard(env: dict, query_arg: str | None) -> dict:
     scope = {
         "subject":             ask_yes_no("  - subject",                       default=True),
         "body":                ask_yes_no("  - message body",                  default=True),
-        "addresses":           ask_yes_no("  - From / To / Cc / Bcc",          default=True),
-        "attachments":         ask_yes_no("  - attachment filenames",          default=True),
+        "addresses":           ask_yes_no("  - From / To / Cc / Bcc",          default=False),
+        "attachments":         ask_yes_no("  - attachment filenames",          default=False),
         "attachment_contents": ask_yes_no("  - attachment contents (slower)",  default=False),
     }
 
@@ -373,10 +347,17 @@ def main() -> None:
                         help="Do NOT search the Subject field")
     parser.add_argument("--no-body",             action="store_true",
                         help="Do NOT search the message body")
+    parser.add_argument("--addresses",           action="store_true",
+                        help="Also search From/To/Cc/Bcc "
+                             "(default: subject and body only)")
+    parser.add_argument("--attachments",         action="store_true",
+                        help="Also search attachment filenames")
+    # Pre-1.x flags: addresses/attachments are now off by default, so these
+    # are accepted for old scripts but change nothing.
     parser.add_argument("--no-addresses",        action="store_true",
-                        help="Do NOT search From/To/Cc/Bcc")
+                        help=argparse.SUPPRESS)
     parser.add_argument("--no-attachments",      action="store_true",
-                        help="Do NOT search attachment filenames")
+                        help=argparse.SUPPRESS)
     parser.add_argument("--attachment-contents", action="store_true",
                         help="Also search inside extracted attachment text (slow)")
     parser.add_argument("--json-output", type=Path, default=None,
@@ -437,8 +418,8 @@ def main() -> None:
         scope = {
             "subject":             not args.no_subject,
             "body":                not args.no_body,
-            "addresses":           not args.no_addresses,
-            "attachments":         not args.no_attachments,
+            "addresses":           bool(args.addresses),
+            "attachments":         bool(args.attachments),
             "attachment_contents": bool(args.attachment_contents),
         }
         json_path = (args.json_output or

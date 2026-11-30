@@ -121,6 +121,50 @@ class AuthExpired(ApiError):
     pass
 
 
+def build_search_payload(query: str, scope: dict, folder: str | None,
+                         recurse: bool = True) -> dict:
+    """JSON body per POST /api/searches con query full-text.
+
+    Ordine e set completo delle chiavi ricalcano il payload che MailStore Web
+    Access invia dal browser (catturato via DevTools): la validazione dell'API
+    sembra richiederle tutte, anche a null. `scope` sceglie i campi:
+    subject / body (default True), addresses / attachments /
+    attachment_contents (default False).
+
+    Indirizzi e nomi allegati sono opt-in: una parola presente in From/To
+    (es. il dominio aziendale) farebbe corrispondere TUTTE le email
+    dell'archivio, non solo quelle che la contengono in oggetto o corpo.
+    """
+    return {
+        'querySubject':            bool(scope.get('subject', True)),
+        'queryFromToCcBcc':        bool(scope.get('addresses', False)),
+        'queryMessageBody':        bool(scope.get('body', True)),
+        'queryAttachments':        bool(scope.get('attachments', False)),
+        'queryAttachmentContents': bool(scope.get('attachment_contents', False)),
+        'hasAttachments':          None,
+        'folderRecurse':           bool(recurse),
+        'query':                   query,
+        'from':                    None,
+        'to':                      None,
+        'folder':                  folder or None,
+        'priority':                'NotSpecified',
+        'sizeMin':                 None,
+        'sizeMax':                 None,
+    }
+
+
+def search_scope_from_args(args) -> dict:
+    """Campi di ricerca dai flag CLI di --search. Default: oggetto + corpo;
+    indirizzi e allegati solo se richiesti esplicitamente."""
+    return {
+        'subject':             not args.search_no_subject,
+        'body':                not args.search_no_body,
+        'addresses':           bool(args.search_addresses),
+        'attachments':         bool(args.search_attachments),
+        'attachment_contents': bool(args.search_attachment_contents),
+    }
+
+
 class WebClient:
     """Client HTTP per la Web Access API di MailStore.
 
@@ -375,6 +419,9 @@ class WebClient:
 
     def create_search(self, folder: str, recursive: bool = False,
                       sort_criteria: str = 'd-desc') -> str:
+        """Crea una search di ENUMERAZIONE cartella (tutti i messaggi, nessuna
+        query testuale). Usata da export/analyze/count: payload storico,
+        volutamente invariato."""
         body = {
             'querySubject': False,
             'queryFromToCcBcc': False,
@@ -385,6 +432,18 @@ class WebClient:
             'folderRecurse': recursive,
             'hasAttachments': None,
         }
+        return self._post_search(body, sort_criteria)
+
+    def create_text_search(self, query: str, scope: dict, folder: str | None,
+                           recursive: bool = True,
+                           sort_criteria: str = 'd-desc') -> str:
+        """Crea una ricerca FULL-TEXT. `scope` sceglie i campi (vedi
+        build_search_payload). Usa il payload completo catturato dal browser:
+        l'API rifiuta le ricerche testuali con chiavi mancanti."""
+        body = build_search_payload(query, scope, folder, recurse=recursive)
+        return self._post_search(body, sort_criteria)
+
+    def _post_search(self, body: dict, sort_criteria: str) -> str:
         data = self._json('POST', '/api/searches',
                           params={'sortCriteria': sort_criteria},
                           json_body=body)
@@ -2702,6 +2761,389 @@ def run_retry_failed(client: WebClient, state: WebApiStateDB,
 
 
 # ============================================================
+# SEARCH MODE (cerca una parola ed esporta solo i match)
+# ============================================================
+
+# La search-cache di MailStore satura facilmente: >8 search concorrenti
+# iniziano a restituire 500 "cached search expired". Cap come per --analyze.
+MAX_PARALLEL_SEARCHES = 8
+
+# Page size per /api/searches/{id}/results.
+SEARCH_RESULTS_PAGE_SIZE = 500
+
+
+def _item_matches_date_filter(item: dict, date_intervals, months) -> bool:
+    """Stesso filtro periodo dell'export, applicato al singolo risultato.
+
+    - `date_intervals` (da _build_date_intervals): la data dell'item deve
+      cadere in almeno un intervallo (estremi inclusi);
+    - altrimenti, soli `months` (senza anno): il mese deve essere tra quelli;
+    - nessun filtro: True.
+    Item senza data (o non parsabile) NON passano un filtro attivo, come
+    nell'export.
+    """
+    if date_intervals:
+        dt = _item_dt(item)
+        if dt is None:
+            return False
+        return any(lo <= dt <= hi for lo, hi in date_intervals)
+    if months:
+        _yr, mo = _item_year_month(item)
+        return mo in months
+    return True
+
+
+def _collect_search_items(client, sid: str, total: int, archive: str,
+                          stop_event: threading.Event,
+                          logger: logging.Logger,
+                          include_re: list, exclude_re: list,
+                          cfg: dict | None = None,
+                          page_size: int = SEARCH_RESULTS_PAGE_SIZE) -> dict:
+    """Pagina su /results e raccoglie i match come item pronti per il download.
+
+    Filtri (nell'ordine): include/exclude sul path completo della cartella
+    (es. "archivio/Posta in arrivo/2024"), periodo (anni/mesi/range come
+    l'export), skip-list `excluded_keys` (--exclude-failed / --exclude-from).
+
+    Ritorna {'items', 'seen', 'filtered', 'error'}:
+      seen     = item letti dal server (prima dei filtri);
+      filtered = item scartati dai filtri;
+      error    = messaggio se la paginazione si è interrotta, altrimenti None.
+    La raccolta è PARZIALE se error è valorizzato o seen < total: il chiamante
+    deve segnalarlo, non spacciare il conteggio per completo.
+    """
+    cfg = cfg or {}
+    date_intervals = cfg.get('date_intervals')
+    months = cfg.get('months') or set()
+    excluded = cfg.get('excluded_keys') or set()
+
+    items: list = []
+    seen = filtered = 0
+    error = None
+    start = 0
+    while start < total and not stop_event.is_set():
+        try:
+            res = client.get_search_results(sid, start, page_size)
+        except AuthExpired:
+            raise
+        except Exception as e:
+            error = (f'paginazione interrotta a offset {start:,}/{total:,}: '
+                     f'{e}')
+            logger.warning('Search results %r: %s', archive, error)
+            break
+        batch = res.get('searchResultItems') or []
+        if not batch:
+            break
+        for it in batch:
+            seen += 1
+            gid, mid = it.get('gid'), it.get('mid')
+            if gid is None or mid is None:
+                filtered += 1
+                continue
+            folder = it.get('folder') or ''
+            if include_re and not any(p.search(folder) for p in include_re):
+                filtered += 1
+                continue
+            if exclude_re and any(p.search(folder) for p in exclude_re):
+                filtered += 1
+                continue
+            if not _item_matches_date_filter(it, date_intervals, months):
+                filtered += 1
+                continue
+            if f'{gid}/{mid}' in excluded:
+                filtered += 1
+                continue
+            items.append({
+                'gid': gid,
+                'mid': mid,
+                'folder': folder or f'{archive}/_unknown',
+                'subject': it.get('subject') or '',
+                'date': it.get('date') or it.get('messageDate') or '',
+            })
+        start += page_size
+    if error is None and seen < total and not stop_event.is_set():
+        error = f'il server ha restituito {seen:,} risultati su {total:,} attesi'
+        logger.warning('Search results %r: %s', archive, error)
+    return {'items': items, 'seen': seen, 'filtered': filtered, 'error': error}
+
+
+def _search_archive(client, archive: str, query: str, scope: dict,
+                    stop_event: threading.Event, logger: logging.Logger,
+                    include_re: list, exclude_re: list,
+                    cfg: dict | None = None) -> dict:
+    """Ricerca ricorsiva su un archivio. Non solleva (tranne AuthExpired):
+    gli errori finiscono in result['error'] così l'archivio NON appare come
+    "0 match" quando in realtà la ricerca è fallita."""
+    result = {'archive': archive, 'server_total': 0, 'items': [],
+              'seen': 0, 'filtered': 0, 'error': None, 'partial': False}
+    if stop_event.is_set():
+        result['error'] = 'interrotta'
+        return result
+    try:
+        sid = client.create_text_search(query, scope, folder=archive,
+                                        recursive=True)
+        client.wait_search_done(sid, timeout=600)
+        total = client.get_search_count(sid)
+    except AuthExpired:
+        raise
+    except Exception as e:
+        logger.error('Search fallita su archivio %r: %s', archive, e)
+        result['error'] = f'ricerca fallita: {e}'
+        return result
+    result['server_total'] = total
+    if total:
+        col = _collect_search_items(client, sid, total, archive, stop_event,
+                                    logger, include_re, exclude_re, cfg)
+        result.update(items=col['items'], seen=col['seen'],
+                      filtered=col['filtered'])
+        if col['error']:
+            result['error'] = col['error']
+            result['partial'] = True
+    return result
+
+
+def _format_search_row(i: int, n: int, r: dict) -> str:
+    """Riga di avanzamento per archivio (anteprima ed export)."""
+    head = f'  [{i}/{n}] {r["archive"][:34]:<34} '
+    if r['error'] and not r['partial']:
+        return head + f'{"ERRORE":>9}  {r["error"][:70]}'
+    line = head + f'{len(r["items"]):>9,} match'
+    if r['filtered']:
+        line += f'  (server {r["server_total"]:,}, {r["filtered"]:,} esclusi dai filtri)'
+    if r['partial']:
+        line += f'  PARZIALE: letti {r["seen"]:,}/{r["server_total"]:,}'
+    return line
+
+
+def run_search(client, archives: list, query: str, scope: dict,
+               output_root: Path, state: WebApiStateDB, cfg: dict,
+               stop_event: threading.Event, logger: logging.Logger,
+               include_re: list, exclude_re: list,
+               workers: int = 8, preview_only: bool = False,
+               json_out: Path | None = None) -> dict:
+    """Cerca `query` negli archivi selezionati e, se non preview, esporta in
+    .eml SOLO le email che corrispondono.
+
+    Due fasi:
+      1. ricerca (parallelismo limitato: la search-cache di MailStore satura);
+      2. download dei match (resume-aware via state.db, atomic write, dedup).
+
+    Applica gli stessi filtri dell'export (cartelle, periodo, skip-list).
+    In preview stampa conteggi per archivio + un campione e non scarica nulla.
+
+    Ritorna un riepilogo: {'matches', 'exported', 'skipped', 'failed',
+    'incomplete': [archivi con errore/parziali], 'auth_failed'}.
+    """
+    search_workers = min(max(1, workers), MAX_PARALLEL_SEARCHES)
+    fields = ', '.join(k for k, v in scope.items() if v) or '(nessuno)'
+    mode = 'ANTEPRIMA' if preview_only else 'RICERCA + EXPORT'
+    summary = {'matches': 0, 'exported': 0, 'skipped': 0, 'failed': 0,
+               'incomplete': [], 'auth_failed': False}
+    print()
+    print(f'{mode}: "{query}" su {len(archives)} archivio/i  (campi: {fields})')
+    if cfg.get('date_intervals'):
+        spans = ', '.join(f'{lo:%Y-%m-%d}→{hi:%Y-%m-%d}'
+                          for lo, hi in sorted(cfg['date_intervals']))
+        print(f'Periodo: {spans}')
+    elif cfg.get('months'):
+        print(f'Periodo: mesi {sorted(cfg["months"])} (ogni anno)')
+    print()
+
+    # ---- Fase 1: ricerca ----
+    results: list = []
+    done = 0
+    try:
+        with ThreadPoolExecutor(max_workers=search_workers,
+                                thread_name_prefix='search') as pool:
+            futs = {pool.submit(_search_archive, client, a, query, scope,
+                                stop_event, logger, include_re, exclude_re,
+                                cfg): a
+                    for a in archives}
+            for fut in as_completed(futs):
+                arc = futs[fut]
+                try:
+                    r = fut.result()
+                except AuthExpired:
+                    summary['auth_failed'] = True
+                    stop_event.set()
+                    continue
+                except Exception as e:  # difensivo: _search_archive non solleva
+                    logger.exception('Search worker exception su %r: %s', arc, e)
+                    r = {'archive': arc, 'server_total': 0, 'items': [],
+                         'seen': 0, 'filtered': 0, 'error': str(e),
+                         'partial': False}
+                done += 1
+                results.append(r)
+                print(_format_search_row(done, len(archives), r))
+    except AuthExpired:
+        summary['auth_failed'] = True
+        stop_event.set()
+
+    all_items = [(r['archive'], it) for r in results for it in r['items']]
+    total_matches = len(all_items)
+    incomplete = [r for r in results if r['error']]
+    # Archivi mai cercati (interruzione/auth) contano come incompleti.
+    searched = {r['archive'] for r in results}
+    never = [a for a in archives if a not in searched]
+    summary['matches'] = total_matches
+    summary['incomplete'] = [r['archive'] for r in incomplete] + never
+
+    print()
+    print('=' * 60)
+    print(f'TOTALE: {total_matches:,} email corrispondono a "{query}"')
+    if summary['incomplete']:
+        warn = sym('⚠', '!')
+        print(f'{warn}  RISULTATO INCOMPLETO: {len(summary["incomplete"])} '
+              f'archivio/i con errori o risultati parziali:')
+        for r in incomplete:
+            print(f'     - {r["archive"]}: {r["error"][:90]}')
+        for a in never:
+            print(f'     - {a}: non cercato (interruzione)')
+        print('   Rilancia la stessa ricerca più tardi: le email già esportate '
+              'vengono saltate.')
+    print('=' * 60)
+    logger.info('search: query=%r preview=%s match=%d archivi=%d incompleti=%s',
+                query, preview_only, total_matches, len(archives),
+                summary['incomplete'])
+
+    # ---- Dump JSON opzionale (utile per script/cron) ----
+    if json_out:
+        try:
+            payload = {
+                'query': query,
+                'scope': scope,
+                'total_matches': total_matches,
+                'complete': not summary['incomplete'],
+                'archives': [{'archive': r['archive'],
+                              'matches': len(r['items']),
+                              'server_total': r['server_total'],
+                              'filtered': r['filtered'],
+                              'partial': r['partial'],
+                              'error': r['error']}
+                             for r in results],
+                'not_searched': never,
+                'items': [{**it, 'archive': a} for a, it in all_items],
+            }
+            json_out.parent.mkdir(parents=True, exist_ok=True)
+            with open(json_out, 'w', encoding='utf-8') as f:
+                json.dump(payload, f, ensure_ascii=False, indent=2)
+            print(f'JSON:   {json_out}')
+        except Exception as e:
+            logger.error('Scrittura JSON match fallita: %s', e)
+
+    if preview_only:
+        sample = all_items[:20]
+        if sample:
+            print()
+            print(f'Anteprima (prime {len(sample)} di {total_matches:,}):')
+            for a, it in sample:
+                subj = (decode_subject(it['subject']) or '(senza oggetto)')[:58]
+                d = (it.get('date') or '')[:19].replace('T', ' ')
+                print(f'  {d:<19}  {it["folder"][:36]:<36}  {subj}')
+        print()
+        if summary['auth_failed']:
+            print(f'{sym("✗", "X")} Autenticazione fallita durante la ricerca.')
+        else:
+            print('Anteprima completata. Premi "Esporta risultati" per '
+                  'scaricare gli .eml corrispondenti.')
+        return summary
+
+    if summary['auth_failed']:
+        print(f'{sym("✗", "X")} Autenticazione fallita: rilancia la ricerca.')
+        return summary
+    if total_matches == 0 or stop_event.is_set():
+        return summary
+
+    # ---- Fase 2: download dei match (resume-aware) ----
+    print()
+    print(f'Scarico {total_matches:,} email…')
+    progress = Progress()
+    progress.update(total_msgs=total_matches,
+                    current_folder=f'search:{query[:30]}')
+    progress.start()
+
+    counter_lock = threading.Lock()
+    counts = {'exported': 0, 'skipped': 0, 'failed': 0}
+
+    def _dl_one(archive: str, item: dict):
+        if stop_event.is_set():
+            return
+        # Resume: salta i (gid, mid) già esportati in un run precedente
+        # (anche dall'export completo, se l'output è lo stesso).
+        if state.is_api_exported(item['gid'], item['mid']):
+            progress.inc(done_msgs=1, skipped_msgs=1, skip_resume=1)
+            with counter_lock:
+                counts['skipped'] += 1
+            return
+        try:
+            download_and_save(client, item, archive, output_root, state,
+                              progress, cfg, logger)
+            with counter_lock:
+                counts['exported'] += 1
+        except AuthExpired:
+            stop_event.set()
+            raise
+        except Exception:
+            # download_and_save ha già registrato il fallimento nel DB.
+            progress.inc(failed_msgs=1)
+            with counter_lock:
+                counts['failed'] += 1
+
+    try:
+        with ThreadPoolExecutor(max_workers=max(1, workers),
+                                thread_name_prefix='dl') as pool:
+            futs = [pool.submit(_dl_one, a, it) for a, it in all_items]
+            for fut in as_completed(futs):
+                try:
+                    fut.result()
+                except AuthExpired:
+                    summary['auth_failed'] = True
+                    stop_event.set()
+                except Exception:
+                    pass
+    finally:
+        progress.stop()
+
+    summary.update(counts)
+    stats = state.api_stats()
+    print()
+    print('=' * 60)
+    print('RICERCA + EXPORT COMPLETATA')
+    print('=' * 60)
+    print(f'Email trovate:         {total_matches:,}')
+    print(f'{sym("✓", "OK")} Esportate:           {counts["exported"]:,}')
+    print(f'Saltate (resume):      {counts["skipped"]:,} '
+          f'(già presenti in questa cartella di output)')
+    print(f'{sym("✗", "X")} Fallite:             {counts["failed"]:,}'
+          + ('  -> recuperabili con --retry-failed' if counts['failed'] else ''))
+    print(f'Volume totale in DB:   {stats["total_size"] / (1024**3):,.2f} GB '
+          f'({stats["count"]:,} email)')
+    if summary['auth_failed']:
+        print(f'{sym("✗", "X")} Autenticazione scaduta durante il download: '
+              f'rilancia per completare (resume via state.db).')
+    elif stop_event.is_set():
+        print(f'{sym("⚠", "!")}  Interrotta: rilancia con la stessa parola per '
+              f'riprendere (resume via state.db).')
+    if summary['incomplete']:
+        print(f'{sym("⚠", "!")}  Ricerca incompleta su '
+              f'{len(summary["incomplete"])} archivio/i (vedi sopra).')
+    logger.info('search-export: query=%r match=%d esportate=%d skip=%d fail=%d',
+                query, total_matches, counts['exported'], counts['skipped'],
+                counts['failed'])
+    return summary
+
+
+def _search_exit_code(summary: dict) -> int:
+    """0 = tutto ok; 2 = auth fallita; 1 = ricerca incompleta o download
+    falliti (utile per script/cron e per la GUI)."""
+    if summary.get('auth_failed'):
+        return 2
+    if summary.get('incomplete') or summary.get('failed'):
+        return 1
+    return 0
+
+
+# ============================================================
 # LOGGING
 # ============================================================
 
@@ -2819,6 +3261,29 @@ def main():
     parser.add_argument('--benchmark-output', type=Path, default=None,
                         help='Path JSON di output per --benchmark '
                              '(default: ./mailstore_benchmark_YYYYMMDD_HHMMSS.json)')
+    parser.add_argument('--search', default=None, metavar='TESTO',
+                        help='Modalità ricerca: cerca questa parola/frase negli '
+                             'archivi selezionati ed esporta SOLO le email che '
+                             'corrispondono. Combinabile con --search-preview.')
+    parser.add_argument('--search-preview', action='store_true',
+                        help='Con --search: mostra solo quante email '
+                             'corrispondono (per archivio) + un campione, senza '
+                             'scaricare nulla.')
+    parser.add_argument('--search-no-subject', action='store_true',
+                        help='Con --search: NON cercare nel campo Oggetto.')
+    parser.add_argument('--search-no-body', action='store_true',
+                        help='Con --search: NON cercare nel corpo del messaggio.')
+    parser.add_argument('--search-addresses', action='store_true',
+                        help='Con --search: cerca ANCHE in From/To/Cc/Bcc '
+                             '(default: solo oggetto e corpo).')
+    parser.add_argument('--search-attachments', action='store_true',
+                        help='Con --search: cerca ANCHE nei nomi degli allegati.')
+    parser.add_argument('--search-attachment-contents', action='store_true',
+                        help='Con --search: cerca anche DENTRO il testo degli '
+                             'allegati (più lento).')
+    parser.add_argument('--search-output', type=Path, default=None,
+                        help='Con --search: salva i match come JSON nel path '
+                             'indicato (oltre/invece dell\'export).')
     parser.add_argument('--scan-tmp', action='store_true',
                         help='Dry-run: scansiona --output e lista i .eml.tmp '
                              'orfani senza cancellare nulla. Non richiede '
@@ -3206,9 +3671,6 @@ def main():
                          workers=workers)
         return
 
-    progress = Progress()
-    progress.start()
-
     # Skip-list: unione di failed_messages (se --exclude-failed) e JSON esterno
     excluded_keys: set[str] = set()
     if args.exclude_failed:
@@ -3263,6 +3725,37 @@ def main():
     elif cfg['months']:
         logger.info('Filtro periodo: soli mesi=%s (scansione per-item)',
                     sorted(cfg['months']))
+
+    # === SEARCH MODE (cerca una parola ed esporta solo i match) ===
+    # Sta DOPO il parsing di periodo/skip-list: la ricerca applica gli stessi
+    # filtri dell'export (--year/--month/--date-from/--date-to,
+    # --exclude-failed/--exclude-from, --include/--exclude-folder).
+    if args.search:
+        scope = search_scope_from_args(args)
+        if not any(scope.values()):
+            print('ERRORE: --search con tutti i campi esclusi: non resta '
+                  'nulla in cui cercare.', file=sys.stderr)
+            sys.exit(2)
+        try:
+            client._ensure_token()
+        except AuthExpired as e:
+            print(f'{sym("✗", "X")} Login fallito: {e.message}', file=sys.stderr)
+            sys.exit(2)
+        except ApiError as e:
+            print(f'{sym("✗", "X")} Server non raggiungibile: {e.message}',
+                  file=sys.stderr)
+            sys.exit(2)
+        logger.info('SEARCH MODE: query=%r preview=%s archives=%d scope=%s',
+                    args.search, args.search_preview, len(archives), scope)
+        summary = run_search(client, archives, args.search, scope,
+                             output_root, state, cfg, stop_event, logger,
+                             include_re, exclude_re, workers=workers,
+                             preview_only=args.search_preview,
+                             json_out=args.search_output)
+        sys.exit(_search_exit_code(summary))
+
+    progress = Progress()
+    progress.start()
 
     # Optional pre-count: fixes the progress-bar total before downloading.
     if args.count_first:

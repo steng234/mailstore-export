@@ -375,9 +375,36 @@ class TestSearchPayload(unittest.TestCase):
         self.assertTrue(p['querySubject'])
         self.assertTrue(p['queryMessageBody'])
         self.assertFalse(p['queryAttachmentContents'])
+        # Default = subject + body only. Addresses/attachment names are
+        # opt-in: a word that appears in From/To (e.g. the company domain)
+        # otherwise matches EVERY email in the archive (seen on a live
+        # server: 100% of the archive with addresses on, ~66% without).
+        self.assertFalse(p['queryFromToCcBcc'])
+        self.assertFalse(p['queryAttachments'])
         self.assertTrue(p['folderRecurse'])
         self.assertIsNone(p['folder'])
         self.assertEqual(p['priority'], 'NotSpecified')
+
+    def _ns(self, **kw):
+        import argparse
+        base = dict(search_no_subject=False, search_no_body=False,
+                    search_addresses=False, search_attachments=False,
+                    search_attachment_contents=False)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def test_cli_scope_default_is_subject_and_body(self):
+        self.assertEqual(wex.search_scope_from_args(self._ns()), {
+            'subject': True, 'body': True, 'addresses': False,
+            'attachments': False, 'attachment_contents': False})
+
+    def test_cli_scope_opt_in_fields(self):
+        s = wex.search_scope_from_args(self._ns(
+            search_no_body=True, search_addresses=True,
+            search_attachments=True, search_attachment_contents=True))
+        self.assertEqual(s, {
+            'subject': True, 'body': False, 'addresses': True,
+            'attachments': True, 'attachment_contents': True})
 
     def test_scope_overrides(self):
         p = search.build_search_payload(
@@ -396,6 +423,12 @@ class TestSearchPayload(unittest.TestCase):
             'sizeMin', 'sizeMax',
         }
         self.assertEqual(set(search.build_search_payload('q', {}, None)), expected)
+
+    def test_single_shared_implementation(self):
+        # mailstore_search must reuse the exporter's payload builder, so the
+        # standalone tool and --search can never drift apart.
+        self.assertIs(search.build_search_payload, wex.build_search_payload)
+        self.assertEqual(search.MAX_PARALLEL_SEARCHES, wex.MAX_PARALLEL_SEARCHES)
 
 
 class TestTrim(unittest.TestCase):
@@ -685,6 +718,208 @@ class TestWriteFailureGuard(unittest.TestCase):
             g.record_write_failure(OSError(13, 'x'))
         self.assertFalse(g.tripped)
         self.assertFalse(ev.is_set())
+
+
+# ============================================================
+# --search mode (ricerca full-text + export dei match)
+# ============================================================
+
+class _FakeSearchClient:
+    """Minimal stand-in for WebClient's search API.
+
+    `data` maps archive -> list of result items. `fail_create` makes
+    create_text_search raise for those archives; `fail_at` makes
+    get_search_results raise at that offset; `short` makes the server
+    return fewer items than it claims.
+    """
+    def __init__(self, data, fail_create=(), fail_at=None, short=False):
+        self.data = data
+        self.fail_create = set(fail_create)
+        self.fail_at = fail_at
+        self.short = short
+        self.payloads = []
+
+    def create_text_search(self, query, scope, folder, recursive=True,
+                           sort_criteria='d-desc'):
+        self.payloads.append((query, dict(scope), folder, recursive))
+        if folder in self.fail_create:
+            raise wex.ApiError(500, 'boom')
+        return folder
+
+    def wait_search_done(self, sid, timeout=600):
+        return 0
+
+    def get_search_count(self, sid):
+        n = len(self.data.get(sid, []))
+        return n + 5 if self.short else n
+
+    def get_search_results(self, sid, start, count):
+        if self.fail_at is not None and start >= self.fail_at:
+            raise wex.ApiError(500, 'The cached search has expired')
+        return {'searchResultItems': self.data.get(sid, [])[start:start + count]}
+
+
+class _QuietLogger:
+    def __getattr__(self, name):
+        return lambda *a, **k: None
+
+
+def _it(gid, mid, folder='arc/INBOX', date='2025-03-10T10:00:00Z'):
+    return {'gid': gid, 'mid': mid, 'folder': folder, 'subject': 's',
+            'date': date}
+
+
+class TestItemMatchesDateFilter(unittest.TestCase):
+    def test_no_filter_passes_everything(self):
+        self.assertTrue(wex._item_matches_date_filter({}, None, set()))
+
+    def test_intervals_inclusive(self):
+        iv = wex._build_date_intervals({2025}, set())
+        self.assertTrue(wex._item_matches_date_filter(
+            {'date': '2025-01-01T00:00:00Z'}, iv, set()))
+        self.assertTrue(wex._item_matches_date_filter(
+            {'date': '2025-12-31T23:59:59Z'}, iv, set()))
+        self.assertFalse(wex._item_matches_date_filter(
+            {'date': '2024-12-31T23:59:59Z'}, iv, set()))
+
+    def test_months_only(self):
+        self.assertTrue(wex._item_matches_date_filter(
+            {'date': '2019-03-05T00:00:00Z'}, None, {3}))
+        self.assertFalse(wex._item_matches_date_filter(
+            {'date': '2019-04-05T00:00:00Z'}, None, {3}))
+
+    def test_undated_fails_active_filter(self):
+        iv = wex._build_date_intervals({2025}, set())
+        self.assertFalse(wex._item_matches_date_filter({}, iv, set()))
+        self.assertFalse(wex._item_matches_date_filter({}, None, {3}))
+
+
+class TestCollectSearchItems(unittest.TestCase):
+    def _collect(self, client, total, cfg=None, inc=(), exc=(), page=2):
+        import re, threading
+        return wex._collect_search_items(
+            client, 'arc', total, 'arc', threading.Event(), _QuietLogger(),
+            [re.compile(p) for p in inc], [re.compile(p) for p in exc],
+            cfg, page_size=page)
+
+    def test_complete_pagination(self):
+        items = [_it(1, i) for i in range(5)]
+        r = self._collect(_FakeSearchClient({'arc': items}), 5)
+        self.assertEqual(len(r['items']), 5)
+        self.assertEqual(r['seen'], 5)
+        self.assertIsNone(r['error'])
+
+    def test_pagination_error_is_reported_not_silent(self):
+        items = [_it(1, i) for i in range(6)]
+        r = self._collect(_FakeSearchClient({'arc': items}, fail_at=4), 6)
+        self.assertEqual(len(r['items']), 4)
+        self.assertIn('offset 4', r['error'])
+
+    def test_server_returns_fewer_than_count(self):
+        items = [_it(1, i) for i in range(3)]
+        r = self._collect(_FakeSearchClient({'arc': items}), 8)
+        self.assertIn('3 risultati su 8', r['error'])
+
+    def test_filters_folder_date_and_skiplist(self):
+        items = [
+            _it(1, 1),                                     # kept
+            _it(1, 2, folder='arc/Trash'),                 # exclude-folder
+            _it(1, 3, date='2023-06-01T00:00:00Z'),        # outside 2025
+            _it(1, 4),                                     # in skip-list
+            {'gid': None, 'mid': 5},                       # malformed
+        ]
+        cfg = {'date_intervals': wex._build_date_intervals({2025}, set()),
+               'months': set(), 'excluded_keys': {'1/4'}}
+        r = self._collect(_FakeSearchClient({'arc': items}), 5, cfg=cfg,
+                          exc=['Trash'])
+        self.assertEqual([(i['gid'], i['mid']) for i in r['items']], [(1, 1)])
+        self.assertEqual(r['filtered'], 4)
+        self.assertIsNone(r['error'])
+
+
+class TestSearchArchive(unittest.TestCase):
+    def _run(self, client, archive='arc'):
+        import threading
+        return wex._search_archive(client, archive, 'q', {'subject': True},
+                                   threading.Event(), _QuietLogger(), [], [])
+
+    def test_create_failure_is_error_not_zero_matches(self):
+        r = self._run(_FakeSearchClient({}, fail_create=['arc']))
+        self.assertIsNotNone(r['error'])
+        self.assertFalse(r['partial'])
+        self.assertEqual(r['items'], [])
+
+    def test_partial_flagged(self):
+        r = self._run(_FakeSearchClient({'arc': [_it(1, 1)]}, short=True))
+        self.assertTrue(r['partial'])
+        self.assertEqual(len(r['items']), 1)
+
+    def test_auth_expired_propagates(self):
+        class C(_FakeSearchClient):
+            def create_text_search(self, *a, **k):
+                raise wex.AuthExpired(401, 'expired')
+        with self.assertRaises(wex.AuthExpired):
+            self._run(C({}))
+
+    def test_format_row(self):
+        ok = {'archive': 'a', 'server_total': 3, 'items': [1, 2, 3],
+              'seen': 3, 'filtered': 0, 'error': None, 'partial': False}
+        self.assertIn('3 match', wex._format_search_row(1, 1, ok))
+        err = dict(ok, items=[], error='ricerca fallita: x')
+        self.assertIn('ERRORE', wex._format_search_row(1, 1, err))
+        part = dict(ok, error='p', partial=True, seen=2, server_total=5)
+        self.assertIn('PARZIALE', wex._format_search_row(1, 1, part))
+
+
+class TestRunSearchPreview(unittest.TestCase):
+    def test_preview_reports_incomplete_and_writes_json_only(self):
+        import contextlib, io, json, threading
+        client = _FakeSearchClient(
+            {'ok': [_it(1, 1, folder='ok/INBOX'), _it(1, 2, folder='ok/INBOX')]},
+            fail_create=['bad'])
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d) / 'hits.json'
+            with contextlib.redirect_stdout(io.StringIO()) as buf:
+                summary = wex.run_search(
+                    client, ['ok', 'bad'], 'fattura', {'subject': True},
+                    Path(d), None, {}, threading.Event(), _QuietLogger(),
+                    [], [], workers=2, preview_only=True, json_out=out)
+            self.assertEqual(summary['matches'], 2)
+            self.assertEqual(summary['incomplete'], ['bad'])
+            self.assertEqual(wex._search_exit_code(summary), 1)
+            self.assertIn('RISULTATO INCOMPLETO', buf.getvalue())
+            payload = json.loads(out.read_text(encoding='utf-8'))
+            self.assertFalse(payload['complete'])
+            self.assertEqual(len(payload['items']), 2)
+            # Preview downloads nothing: only the JSON exists in the folder.
+            self.assertEqual(sorted(p.name for p in Path(d).iterdir()),
+                             ['hits.json'])
+
+    def test_exit_codes(self):
+        self.assertEqual(wex._search_exit_code(
+            {'incomplete': [], 'failed': 0}), 0)
+        self.assertEqual(wex._search_exit_code(
+            {'incomplete': [], 'failed': 3}), 1)
+        self.assertEqual(wex._search_exit_code(
+            {'auth_failed': True, 'incomplete': ['x']}), 2)
+
+    def test_text_search_uses_full_payload(self):
+        sent = {}
+
+        class C(wex.WebClient):
+            def __init__(self):
+                pass
+
+            def _json(self, method, path, **kw):
+                sent.update(kw['json_body'])
+                return {'searchId': 'sid1'}
+
+        sid = C().create_text_search('ordine 12', {'body': False}, 'arc')
+        self.assertEqual(sid, 'sid1')
+        self.assertEqual(sent['query'], 'ordine 12')
+        self.assertFalse(sent['queryMessageBody'])
+        self.assertEqual(sent['priority'], 'NotSpecified')
+        self.assertTrue(sent['folderRecurse'])
 
 
 if __name__ == '__main__':

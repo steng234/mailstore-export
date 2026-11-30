@@ -85,6 +85,10 @@ T = {
                      'Ha precedenza su anni/mesi; scarica diretto la finestra.',
         'sel_all': '[ sel. tutti ]',
         'desel_all': '[ desel. tutti ]', 'search': 'cerca',
+        'card_search': 'Ricerca testo nelle email',
+        'search_hint': 'Cerca una parola/frase nell\'oggetto o nel corpo delle email '
+                       'degli archivi selezionati; "Cerca" mostra i match, poi esportali.',
+        'search_do': '[ cerca ]', 'search_export': '[ esporta risultati ]',
         'arc_hint': '(premi "Test & carica archivi" per popolare)',
         'no_match': 'nessun archivio corrisponde', 'load_env': '[ carica .env ]',
         'test': '[ test & carica archivi ]', 'export': '[ ▶ EXPORT ]',
@@ -114,6 +118,11 @@ T = {
                      'precedence over years/months; fetches the window directly.',
         'sel_all': '[ select all ]',
         'desel_all': '[ deselect all ]', 'search': 'search',
+        'card_search': 'Full-text email search',
+        'search_hint': 'Search a word/phrase in the subject or body of the emails in '
+                       'the selected archives; '
+                       '"search" shows the matches, then export them.',
+        'search_do': '[ search ]', 'search_export': '[ export results ]',
         'arc_hint': '(press "test & load archives" to populate)',
         'no_match': 'no archive matches', 'load_env': '[ load .env ]',
         'test': '[ test & load archives ]', 'export': '[ ▶ EXPORT ]',
@@ -144,6 +153,11 @@ T = {
                      'prioridad sobre años/meses; baja la ventana directamente.',
         'sel_all': '[ sel. todo ]',
         'desel_all': '[ desel. todo ]', 'search': 'buscar',
+        'card_search': 'Búsqueda de texto en los correos',
+        'search_hint': 'Busca una palabra/frase en el asunto o cuerpo de los correos '
+                       'de los archivos seleccionados; '
+                       '"buscar" muestra las coincidencias, luego expórtalas.',
+        'search_do': '[ buscar ]', 'search_export': '[ exportar resultados ]',
         'arc_hint': '(pulsa "probar y cargar archivos" para poblar)',
         'no_match': 'ningún archivo coincide', 'load_env': '[ cargar .env ]',
         'test': '[ probar y cargar archivos ]', 'export': '[ ▶ EXPORTAR ]',
@@ -174,6 +188,11 @@ T = {
                      'sur années/mois ; télécharge directement la fenêtre.',
         'sel_all': '[ tout sél. ]',
         'desel_all': '[ tout désél. ]', 'search': 'rechercher',
+        'card_search': 'Recherche texte dans les e-mails',
+        'search_hint': 'Recherchez un mot/une phrase dans l\'objet ou le corps des '
+                       'e-mails des archives sélectionnées ; "rechercher" montre les résultats, '
+                       'puis exportez-les.',
+        'search_do': '[ rechercher ]', 'search_export': '[ exporter résultats ]',
         'arc_hint': '(cliquez "tester & charger archives" pour remplir)',
         'no_match': 'aucune archive ne correspond', 'load_env': '[ charger .env ]',
         'test': '[ tester & charger archives ]', 'export': '[ ▶ EXPORT ]',
@@ -866,6 +885,7 @@ class MailStoreGUI:
         self.var_split_year = tk.BooleanVar(value=False)
         self.var_count_first = tk.BooleanVar(value=True)
         self.var_arc_search = tk.StringVar()
+        self.var_search_text = tk.StringVar()  # full-text email search query
         self._archive_rows: list[tuple[str, bool]] = []
         # Year/month multi-select via HTML-style <select multiple> (Listbox).
         # Empty selection = all years / all months.
@@ -1193,10 +1213,36 @@ class MailStoreGUI:
         self._arc_canvas.grid(row=0, column=0, sticky='ew')
         sb.grid(row=0, column=1, sticky='ns', padx=(6, 0))
 
+        # Text-search card: find emails containing a word across the selected
+        # archives, then export only those matches (.eml). Two-step on purpose:
+        # "search" previews the match counts, "export results" downloads them.
+        srch = Card(outer, self.t('card_search'), title_font=self.font_h2)
+        srch.pack(fill='x', pady=(0, 12))
+        sb2 = srch.body
+        sb2.columnconfigure(0, weight=1)
+        ttk.Label(sb2, text=self.t('search_hint'), style='CardMuted.TLabel',
+                  font=self.font_xs).grid(row=0, column=0, sticky='w')
+        srow = tk.Frame(sb2, bg=CARD)
+        srow.grid(row=1, column=0, sticky='ew', pady=(8, 0))
+        REntry(srow, self.var_search_text, font=self.font_base, width=320,
+               icon='search').pack(side='left')
+        self.btn_search = RBtn(srow, self.t('search_do'), self.on_search_preview,
+                               parent_bg=CARD, font=self.font_btn)
+        self.btn_search.pack(side='left', padx=(8, 0))
+        self.btn_search_export = RBtn(srow, self.t('search_export'),
+                                      self.on_search_export, parent_bg=CARD,
+                                      bg=ACCENT, fg='#001a08', hover=ACCENT_HI,
+                                      pressed=ACCENT_LO, font=self.font_btn_b)
+        self.btn_search_export.pack(side='left', padx=(6, 0))
+
         # Actions row
         act = tk.Frame(outer, bg=BG)
         act.pack(fill='x', pady=(0, 12))
         self.action_buttons: list[RBtn] = []
+        # Search buttons are disabled together with the other actions while a
+        # subprocess is running.
+        self.action_buttons.append(self.btn_search)
+        self.action_buttons.append(self.btn_search_export)
         self.btn_export = RBtn(act, self.t('export'), self.on_export, parent_bg=BG,
                                bg=ACCENT, fg='#001a08', hover=ACCENT_HI,
                                pressed=ACCENT_LO, font=self.font_btn_b, padx=20)
@@ -1567,6 +1613,56 @@ class MailStoreGUI:
                 '\n\nIl resume è automatico (state.db).'):
             return
         self._launch(argv, label='export')
+
+    # ----- text search ------------------------------------------------------
+
+    def _search_argv(self):
+        """Build the argv shared by preview and export. Requires a query, at
+        least one selected archive and an output folder."""
+        q = self.var_search_text.get().strip()
+        if not q:
+            return None, 'Scrivi una parola o frase da cercare.'
+        argv, err = self._common_argv(require_archives=True, require_output=True)
+        if err:
+            return None, err
+        argv += ['--search', q]
+        return argv, None
+
+    def on_search_preview(self) -> None:
+        argv, err = self._search_argv()
+        if err:
+            messagebox.showerror('Cerca', err)
+            return
+        argv += ['--search-preview']
+        self._launch(argv, label='search-preview')
+
+    def on_search_export(self) -> None:
+        argv, err = self._search_argv()
+        if err:
+            messagebox.showerror('Esporta risultati', err)
+            return
+        q = self.var_search_text.get().strip()
+        n = len(self._selected_archives())
+        out = self.var_output.get().strip()
+        # The resume DB lives in the output folder: if it already holds a full
+        # export, matches already downloaded there are skipped, not copied.
+        # Warn so the user picks a dedicated folder for "only the matches".
+        shared = (Path(out).expanduser() / '.mailstore_webapi_export'
+                  / 'state.db').exists()
+        note = ('\n\nATTENZIONE: questa cartella contiene già un export '
+                '(state.db). Le email già scaricate lì verranno SALTATE, non '
+                'copiate. Per avere una cartella con SOLO i risultati della '
+                'ricerca, scegline una nuova.') if shared else ''
+        if not messagebox.askyesno(
+                'Esporta risultati ricerca',
+                f'Cercare "{q}" in {n} archivio/i ed esportare TUTTE le email '
+                f'che corrispondono in:\n{out}?\n\n'
+                'Vengono applicati anche i filtri anno/mese/data e cartelle.\n'
+                'Suggerimento: usa prima "Cerca" per vedere quante sono.\n'
+                'Il resume è automatico (state.db).' + note,
+                icon='warning' if shared else 'question'):
+            return
+        self._launch(argv, label='search-export')
 
     def on_analyze(self) -> None:
         argv, err = self._common_argv(require_archives=True, require_output=True)

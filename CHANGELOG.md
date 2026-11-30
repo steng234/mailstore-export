@@ -13,9 +13,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   path sanitization, filename building, MIME subject decoding, IMAP `LIST` /
   `NAMESPACE` parsing, selection parsing, `.env` loading, and date helpers.
 - **CI**: the suite now runs on Python 3.9 → 3.13 alongside `py_compile`.
+- **Full-text search + export** in `mailstore_webapi_export.py`: `--search`,
+  `--search-preview`, per-field switches (`--search-no-subject`,
+  `--search-no-body`, opt-in `--search-addresses` / `--search-attachments`),
+  `--search-attachment-contents`, `--search-output` (JSON). Honors the same
+  period / folder / skip-list filters as the export, is resume-aware, and
+  reports archives whose search failed or returned partial results (exit
+  code 1) instead of showing them as "0 matches".
+- **GUI search card**: "search" (preview) and "export results" buttons; warns
+  when the output folder already holds a full export.
 
 ### Changed
 
+- **Search matches subject + body by default.** From/To/Cc/Bcc and attachment
+  names are now opt-in (`--search-addresses`, `--search-attachments`;
+  `mailstore_search.py --addresses / --attachments`). With them on by default
+  a word present in an address (e.g. the company domain) matched every email
+  in the archive, so "search + export" exported everything.
+
+- `build_search_payload` moved into `mailstore_webapi_export.py`
+  (`WebClient.create_text_search`); `mailstore_search.py` now reuses it, and
+  also flags partial/failed archives in its results table.
 - README: terminal-styled header, status badges, a tests section, and author info.
 - Project authorship and license set to Stefan Anghel ([@steng234](https://github.com/steng234)).
 

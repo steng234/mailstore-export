@@ -128,6 +128,43 @@ python3 mailstore_webapi_export.py --no-interactive \
   --include-folder "Posta in arrivo|Posta inviata"
 ```
 
+### Full-text search + export only the matches
+
+Searches a word/phrase inside the selected archives and exports **only** the
+matching emails as `.eml`. Applies the same filters as the regular export
+(`--year`/`--month`/`--date-from`/`--date-to`, `--include-folder`/
+`--exclude-folder`, `--exclude-failed`/`--exclude-from`). Resume is automatic.
+
+```bash
+# 1. Preview: how many matches per archive + a sample (downloads nothing)
+python3 mailstore_webapi_export.py --no-interactive \
+  --archive admin --archive b.montanari \
+  --output ./eml_fattura --year 2025 \
+  --search "fattura" --search-preview
+
+# 2. Export the matches (same command without --search-preview)
+python3 mailstore_webapi_export.py --no-interactive \
+  --archive admin --output ./eml_fattura --year 2025 --search "fattura"
+
+# Default fields: subject + body. Subject only:
+python3 mailstore_webapi_export.py ... --search "ordine 1234" --search-no-body
+
+# Also match sender/recipients or attachment names (opt-in: a word found in
+# an address, e.g. the company domain, matches nearly every email)
+python3 mailstore_webapi_export.py ... --search "rossi" --search-addresses
+
+# Also save the match list as JSON
+python3 mailstore_webapi_export.py ... --search "fattura" --search-output ./hits.json
+```
+
+> Use a **dedicated `--output` folder** for search exports. If you point it at
+> the folder of a full export, the matches already downloaded there are
+> skipped (resume), not copied.
+
+Exit codes: `0` ok · `1` search incomplete on some archive (error / partial
+results — listed in the report) or some downloads failed · `2` login/network
+error or invalid options.
+
 ### All WebAPI script flags
 
 ```bash
@@ -157,6 +194,12 @@ python3 mailstore_webapi_export.py --help
 | `--benchmark-samples N` | samples per step |
 | `--benchmark-workers "1,4,8,..."` | CSV of worker counts to try |
 | `--benchmark-output PATH` | JSON output path |
+| `--search TEXT` | full-text search; exports only the matching emails |
+| `--search-preview` | with `--search`: counts + sample only, no download |
+| `--search-no-subject` / `--search-no-body` | with `--search`: skip that field |
+| `--search-addresses` / `--search-attachments` | with `--search`: also match From/To/Cc/Bcc or attachment names (default: subject + body only) |
+| `--search-attachment-contents` | with `--search`: also search inside attachments (slower) |
+| `--search-output PATH` | with `--search`: dump the matches as JSON |
 
 ---
 
