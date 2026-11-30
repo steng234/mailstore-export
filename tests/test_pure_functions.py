@@ -837,6 +837,84 @@ class TestCollectSearchItems(unittest.TestCase):
         self.assertIsNone(r['error'])
 
 
+class TestSearchFolderFiltersAndStop(unittest.TestCase):
+    """Search items carry the folder WITH the archive prefix
+    ('arc/INBOX'); the export filters paths WITHOUT it ('INBOX'). The same
+    --include/--exclude-folder regex must behave identically in both."""
+    def _collect(self, items, inc=(), exc=(), stop=False, total=None):
+        import re, threading
+        ev = threading.Event()
+        if stop:
+            ev.set()
+        return wex._collect_search_items(
+            _FakeSearchClient({'arc': items}), 'arc',
+            len(items) if total is None else total, 'arc', ev,
+            _QuietLogger(), [re.compile(p) for p in inc],
+            [re.compile(p) for p in exc], None, page_size=2)
+
+    def test_anchored_include_matches_like_export(self):
+        r = self._collect([_it(1, 1, folder='arc/INBOX'),
+                           _it(1, 2, folder='arc/Sent')], inc=['^INBOX'])
+        self.assertEqual([i['mid'] for i in r['items']], [1])
+
+    def test_anchored_exclude_matches_like_export(self):
+        r = self._collect([_it(1, 1, folder='arc/Trash/old'),
+                           _it(1, 2, folder='arc/INBOX')], exc=['^Trash'])
+        self.assertEqual([i['mid'] for i in r['items']], [2])
+
+    def test_saved_folder_keeps_archive_prefix(self):
+        r = self._collect([_it(1, 1, folder='arc/INBOX')])
+        self.assertEqual(r['items'][0]['folder'], 'arc/INBOX')
+
+    def test_interrupted_paging_is_an_error(self):
+        r = self._collect([_it(1, i) for i in range(4)], stop=True)
+        self.assertIsNotNone(r['error'])
+
+
+class TestSearchArgsValidation(unittest.TestCase):
+    """A malformed --search command line must never fall through to a full
+    export of every message."""
+    def _ns(self, **kw):
+        import argparse
+        base = dict(search=None, search_preview=False,
+                    search_no_subject=False, search_no_body=False,
+                    search_addresses=False, search_attachments=False,
+                    search_attachment_contents=False, search_output=None,
+                    analyze=False, benchmark=False, scan_tmp=False,
+                    list_failed=False, doctor=False, reconcile=False,
+                    retry_failed=False, reset_state=False)
+        base.update(kw)
+        return argparse.Namespace(**base)
+
+    def test_plain_export_ok(self):
+        self.assertIsNone(wex.validate_search_args(self._ns()))
+
+    def test_valid_search_ok(self):
+        self.assertIsNone(wex.validate_search_args(
+            self._ns(search='fattura', search_preview=True)))
+
+    def test_empty_query_rejected(self):
+        for q in ('', '   '):
+            self.assertIsNotNone(wex.validate_search_args(self._ns(search=q)))
+
+    def test_search_flags_without_search_rejected(self):
+        for flag in ('search_preview', 'search_addresses', 'search_no_body'):
+            self.assertIsNotNone(
+                wex.validate_search_args(self._ns(**{flag: True})), flag)
+
+    def test_search_with_other_mode_rejected(self):
+        self.assertIsNotNone(wex.validate_search_args(
+            self._ns(search='x', analyze=True)))
+
+
+class TestSearchExitCode(unittest.TestCase):
+    def test_interrupted_is_not_success(self):
+        self.assertEqual(wex._search_exit_code({'interrupted': True}), 1)
+
+    def test_clean_run_is_zero(self):
+        self.assertEqual(wex._search_exit_code({}), 0)
+
+
 class TestSearchArchive(unittest.TestCase):
     def _run(self, client, archive='arc'):
         import threading

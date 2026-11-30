@@ -1625,7 +1625,8 @@ class MailStoreGUI:
         argv, err = self._common_argv(require_archives=True, require_output=True)
         if err:
             return None, err
-        argv += ['--search', q]
+        # '--search=q' so a query starting with '-' is not read as a flag.
+        argv += [f'--search={q}']
         return argv, None
 
     def on_search_preview(self) -> None:

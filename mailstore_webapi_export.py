@@ -2801,8 +2801,8 @@ def _collect_search_items(client, sid: str, total: int, archive: str,
                           page_size: int = SEARCH_RESULTS_PAGE_SIZE) -> dict:
     """Pagina su /results e raccoglie i match come item pronti per il download.
 
-    Filtri (nell'ordine): include/exclude sul path completo della cartella
-    (es. "archivio/Posta in arrivo/2024"), periodo (anni/mesi/range come
+    Filtri (nell'ordine): include/exclude sul path della cartella SENZA
+    prefisso archivio (es. "Posta in arrivo/2024", come l'export), periodo (anni/mesi/range come
     l'export), skip-list `excluded_keys` (--exclude-failed / --exclude-from).
 
     Ritorna {'items', 'seen', 'filtered', 'error'}:
@@ -2821,6 +2821,7 @@ def _collect_search_items(client, sid: str, total: int, archive: str,
     seen = filtered = 0
     error = None
     start = 0
+    prefix = archive + '/'
     while start < total and not stop_event.is_set():
         try:
             res = client.get_search_results(sid, start, page_size)
@@ -2841,10 +2842,14 @@ def _collect_search_items(client, sid: str, total: int, archive: str,
                 filtered += 1
                 continue
             folder = it.get('folder') or ''
-            if include_re and not any(p.search(folder) for p in include_re):
+            # L'export filtra i path SENZA prefisso archivio (vedi
+            # list_all_folders): stessa regex -> stesso risultato.
+            rel = (folder[len(prefix):] if folder.startswith(prefix)
+                   else folder)
+            if include_re and not any(p.search(rel) for p in include_re):
                 filtered += 1
                 continue
-            if exclude_re and any(p.search(folder) for p in exclude_re):
+            if exclude_re and any(p.search(rel) for p in exclude_re):
                 filtered += 1
                 continue
             if not _item_matches_date_filter(it, date_intervals, months):
@@ -2861,8 +2866,12 @@ def _collect_search_items(client, sid: str, total: int, archive: str,
                 'date': it.get('date') or it.get('messageDate') or '',
             })
         start += page_size
-    if error is None and seen < total and not stop_event.is_set():
-        error = f'il server ha restituito {seen:,} risultati su {total:,} attesi'
+    if error is None and seen < total:
+        if stop_event.is_set():
+            error = f'interrotta: letti {seen:,} risultati su {total:,}'
+        else:
+            error = (f'il server ha restituito {seen:,} risultati su '
+                     f'{total:,} attesi')
         logger.warning('Search results %r: %s', archive, error)
     return {'items': items, 'seen': seen, 'filtered': filtered, 'error': error}
 
@@ -2938,7 +2947,7 @@ def run_search(client, archives: list, query: str, scope: dict,
     fields = ', '.join(k for k, v in scope.items() if v) or '(nessuno)'
     mode = 'ANTEPRIMA' if preview_only else 'RICERCA + EXPORT'
     summary = {'matches': 0, 'exported': 0, 'skipped': 0, 'failed': 0,
-               'incomplete': [], 'auth_failed': False}
+               'incomplete': [], 'auth_failed': False, 'interrupted': False}
     print()
     print(f'{mode}: "{query}" su {len(archives)} archivio/i  (campi: {fields})')
     if cfg.get('date_intervals'):
@@ -3052,6 +3061,7 @@ def run_search(client, archives: list, query: str, scope: dict,
         print(f'{sym("✗", "X")} Autenticazione fallita: rilancia la ricerca.')
         return summary
     if total_matches == 0 or stop_event.is_set():
+        summary['interrupted'] = stop_event.is_set()
         return summary
 
     # ---- Fase 2: download dei match (resume-aware) ----
@@ -3105,6 +3115,7 @@ def run_search(client, archives: list, query: str, scope: dict,
         progress.stop()
 
     summary.update(counts)
+    summary['interrupted'] = stop_event.is_set()
     stats = state.api_stats()
     print()
     print('=' * 60)
@@ -3133,12 +3144,40 @@ def run_search(client, archives: list, query: str, scope: dict,
     return summary
 
 
+_SEARCH_ONLY_FLAGS = ('search_preview', 'search_no_subject', 'search_no_body',
+                      'search_addresses', 'search_attachments',
+                      'search_attachment_contents', 'search_output')
+_OTHER_MODE_FLAGS = ('analyze', 'benchmark', 'scan_tmp', 'list_failed',
+                     'doctor', 'reconcile', 'retry_failed', 'reset_state')
+
+
+def validate_search_args(args) -> str | None:
+    """Messaggio d'errore se la riga di comando di --search è malformata,
+    altrimenti None. Una --search vuota o un --search-* senza --search NON
+    devono mai ricadere nell'export completo di tutte le email."""
+    q = getattr(args, 'search', None)
+    if q is None:
+        used = [f for f in _SEARCH_ONLY_FLAGS if getattr(args, f, None)]
+        if used:
+            flags = ', '.join('--' + f.replace('_', '-') for f in used)
+            return f'{flags} richiede --search TESTO.'
+        return None
+    if not q.strip():
+        return '--search vuoto: specifica la parola o frase da cercare.'
+    other = [f for f in _OTHER_MODE_FLAGS if getattr(args, f, None)]
+    if other:
+        flags = ', '.join('--' + f.replace('_', '-') for f in other)
+        return f'--search non si combina con {flags}.'
+    return None
+
+
 def _search_exit_code(summary: dict) -> int:
-    """0 = tutto ok; 2 = auth fallita; 1 = ricerca incompleta o download
-    falliti (utile per script/cron e per la GUI)."""
+    """0 = tutto ok; 2 = auth fallita; 1 = ricerca incompleta, interrotta o
+    download falliti (utile per script/cron e per la GUI)."""
     if summary.get('auth_failed'):
         return 2
-    if summary.get('incomplete') or summary.get('failed'):
+    if (summary.get('incomplete') or summary.get('failed')
+            or summary.get('interrupted')):
         return 1
     return 0
 
@@ -3332,6 +3371,9 @@ def main():
                              '.eml. Richiede --output. Un nuovo export ripartirà '
                              'da zero (possibili duplicati se i .eml ci sono già).')
     args = parser.parse_args()
+    search_err = validate_search_args(args)
+    if search_err:
+        parser.error(search_err)
 
     # Carica .env (CLI args hanno priorità su env)
     env = load_env_file(args.env_file)
@@ -3730,7 +3772,7 @@ def main():
     # Sta DOPO il parsing di periodo/skip-list: la ricerca applica gli stessi
     # filtri dell'export (--year/--month/--date-from/--date-to,
     # --exclude-failed/--exclude-from, --include/--exclude-folder).
-    if args.search:
+    if args.search is not None:
         scope = search_scope_from_args(args)
         if not any(scope.values()):
             print('ERRORE: --search con tutti i campi esclusi: non resta '

@@ -30,6 +30,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mailstore_search.py --addresses / --attachments`). With them on by default
   a word present in an address (e.g. the company domain) matched every email
   in the archive, so "search + export" exported everything.
+- `--search` command line is validated: an empty query, a `--search-*` flag
+  without `--search`, or `--search` combined with another mode now exit 2
+  instead of silently running a full export.
+- Search `--include-folder` / `--exclude-folder` match the folder path
+  without the archive prefix, exactly like the export (anchored `^INBOX`
+  now behaves the same in both modes).
+- An interrupted search/export (Ctrl+C, GUI stop) exits 1 and marks the
+  results incomplete instead of reporting success.
 
 - `build_search_payload` moved into `mailstore_webapi_export.py`
   (`WebClient.create_text_search`); `mailstore_search.py` now reuses it, and
