@@ -10,31 +10,31 @@ jobs:
   compile:
     name: py_compile (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    # Official python images instead of setup-python: newer runner images
+    # (Ubuntu 26.04) no longer ship EOL Python 3.9, which is the version the
+    # real users run. The container keeps it testable.
+    container: python:${{ matrix.python-version }}-slim
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
       - name: Byte-compile all modules
         run: python -m py_compile mailstore_export.py mailstore_webapi_export.py mailstore_search.py mailstore_webapi_probe.py mailstore_gui.py make_icon.py
 
   test:
     name: unittest (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    # Official python images instead of setup-python: newer runner images
+    # (Ubuntu 26.04) no longer ship EOL Python 3.9, which is the version the
+    # real users run. The container keeps it testable.
+    container: python:${{ matrix.python-version }}-slim
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.9", "3.10", "3.11", "3.12", "3.13"]
     steps:
       - uses: actions/checkout@v4
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
       - name: Run the test suite (stdlib only, no network)
         run: python -m unittest discover -s tests -v
